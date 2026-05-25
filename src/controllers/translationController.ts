@@ -532,16 +532,15 @@ export const bulkUpload = async (req: AuthRequest, res: Response) => {
       status = TRANSLATION_STATUS.PENDING_APPROVAL;
     }
 
-    const results = [];
-    let updatedCount = 0;
+    // ─── Build bulkWrite operations ───────────────────────────────────────────
+    // Instead of N sequential DB round trips, we send ONE batched request.
+    const operations: any[] = [];
 
     for (const [lang, keys] of Object.entries(data)) {
       if (typeof keys !== 'object') continue;
       
       for (const [rawKey, value] of Object.entries(keys as object)) {
-        // --- BUG FIX 1: Parse namespace from colon-notation ---
-        // "nav:how_it_works" → namespace="nav", key="how_it_works"
-        // "auth.login.title" → namespace="common", key="auth.login.title" (dot-only, no colon)
+        // Parse namespace from colon-notation: "nav:how_it_works" → ns="nav", key="how_it_works"
         let namespace = 'common';
         let key = rawKey;
         const colonIdx = rawKey.indexOf(':');
@@ -550,39 +549,42 @@ export const bulkUpload = async (req: AuthRequest, res: Response) => {
           key = rawKey.slice(colonIdx + 1);
         }
 
-        // --- BUG FIX 2: Merge on duplicate (upsert) instead of skip ---
-        // findOneAndUpdate with upsert creates if missing, updates if existing
-        const existing = await Translation.findOne({ projectId, language: lang, key, namespace, environment, isArchived: false });
-        
-        if (existing) {
-          // Merge: update value of existing translation
-          existing.value = value as string;
-          existing.status = status as any;
-          existing.updatedBy = req.user!._id;
-          await existing.save();
-          updatedCount++;
-          results.push(existing);
-        } else {
-          // Insert new translation
-          const translation = new Translation({
-            projectId,
-            language: lang,
-            namespace,
-            key,
-            value,
-            environment,
-            status,
-            createdBy: req.user!._id,
-            updatedBy: req.user!._id,
-            isArchived: false,
-          });
-          await translation.save();
-          results.push(translation);
-        }
+        operations.push({
+          updateOne: {
+            filter: { projectId, language: lang, key, namespace, environment, isArchived: false },
+            update: {
+              $set: {
+                value: value as string,
+                status,
+                updatedBy: req.user!._id,
+                isArchived: false,
+              },
+              $setOnInsert: {
+                projectId,
+                language: lang,
+                key,
+                namespace,
+                environment,
+                createdBy: req.user!._id,
+              }
+            },
+            upsert: true
+          }
+        });
       }
     }
 
-    // --- BUG FIX 4: Register new languages into project.languages ---
+    if (operations.length === 0) {
+      return res.status(400).json({ message: 'No valid translation entries found in the uploaded data.' });
+    }
+
+    // ─── Single DB call for ALL operations ────────────────────────────────────
+    const bulkResult = await Translation.bulkWrite(operations, { ordered: false });
+
+    const insertedCount = bulkResult.upsertedCount;
+    const updatedCount = bulkResult.modifiedCount;
+
+    // ─── Register new languages into project.languages ────────────────────────
     const newLanguagesToRegister: string[] = req.body.newLanguagesToRegister || [];
     if (newLanguagesToRegister.length > 0 && project) {
       await Project.findByIdAndUpdate(
@@ -605,11 +607,7 @@ export const bulkUpload = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    if (results.length > 0) {
-      await cacheService.invalidatePattern(`sdk:${projectId}:${environment}`);
-    }
-
-    const insertedCount = results.length - updatedCount;
+    await cacheService.invalidatePattern(`sdk:${projectId}:${environment}`);
 
     // Batch audit log (non-blocking — single entry for the whole import)
     audit.logBatch({
@@ -617,12 +615,12 @@ export const bulkUpload = async (req: AuthRequest, res: Response) => {
       category: AUDIT_CATEGORIES.IMPORT_EXPORT,
       userId: req.user!._id.toString(),
       projectId,
-      metadata: { environment, insertedCount, updatedCount, newLanguages: newLanguagesToRegister, status },
+      metadata: { environment, insertedCount, updatedCount, totalOps: operations.length, newLanguages: newLanguagesToRegister, status },
     });
 
     res.status(201).json({ 
       message: `Successfully imported ${insertedCount} new keys and merged ${updatedCount} existing keys.`, 
-      count: results.length,
+      count: operations.length,
       insertedCount,
       updatedCount,
       newLanguagesRegistered: newLanguagesToRegister,
