@@ -702,3 +702,165 @@ export const getProjectPendingStats = async (req: AuthRequest, res: Response) =>
     res.status(500).json({ message: error.message });
   }
 };
+
+export const batchApproveTranslations = async (req: AuthRequest, res: Response) => {
+  const { ids } = req.body;
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return res.status(400).json({ message: 'No IDs provided for approval' });
+  }
+
+  try {
+    const translations = await Translation.find({ _id: { $in: ids }, isArchived: { $ne: true } });
+    if (translations.length === 0) {
+      return res.status(404).json({ message: 'No valid translations found to approve' });
+    }
+
+    const permissionCache: Record<string, boolean> = {};
+    const approvedList: any[] = [];
+    const cacheInvalidationKeys = new Set<string>();
+    const auditLogs: any[] = [];
+
+    for (const translation of translations) {
+      const projIdStr = translation.projectId.toString();
+      const env = translation.environment;
+      const permKey = `${projIdStr}:${env}`;
+
+      if (permissionCache[permKey] === undefined) {
+        const membership = await ProjectMember.findOne({ projectId: translation.projectId, userId: req.user!._id });
+        const project = await Project.findById(translation.projectId);
+        const isRestricted = project?.restrictedEnvironments?.includes(env);
+
+        permissionCache[permKey] = (membership?.role === ROLES.OWNER || membership?.role === ROLES.ADMIN) || (!isRestricted && membership?.role === ROLES.EDITOR);
+      }
+
+      if (!permissionCache[permKey]) {
+        return res.status(403).json({ message: `Forbidden: You do not have permission to approve translations in ${env}.` });
+      }
+
+      if (translation.requestedAction === REQUEST_ACTIONS.DELETE) {
+        translation.isArchived = true;
+      }
+      
+      translation.status = TRANSLATION_STATUS.APPROVED;
+      translation.requestedBy = undefined as any;
+      translation.requestedAction = undefined as any;
+      translation.updatedBy = req.user!._id;
+
+      await translation.save();
+      approvedList.push(translation);
+
+      cacheInvalidationKeys.add(`sdk:${translation.projectId}:${translation.environment}`);
+
+      auditLogs.push({
+        type: AUDIT_TYPES.TRANSLATION_APPROVE,
+        category: AUDIT_CATEGORIES.TRANSLATION,
+        userId: req.user!._id.toString(),
+        projectId: translation.projectId.toString(),
+        entityType: 'Translation',
+        entityId: translation._id.toString(),
+        metadata: { key: translation.key, language: translation.language, environment: translation.environment, batch: true },
+      });
+    }
+
+    // Invalidate cache once per project-environment
+    for (const key of cacheInvalidationKeys) {
+      await cacheService.invalidatePattern(key);
+    }
+
+    // Audit logs (non-blocking)
+    for (const log of auditLogs) {
+      audit.log(log);
+    }
+
+    res.json({ success: true, count: approvedList.length, translations: approvedList });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+export const batchRejectTranslations = async (req: AuthRequest, res: Response) => {
+  const { ids, deleteRecord = false } = req.body;
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return res.status(400).json({ message: 'No IDs provided for rejection' });
+  }
+
+  try {
+    const translations = await Translation.find({ _id: { $in: ids }, isArchived: { $ne: true } });
+    if (translations.length === 0) {
+      return res.status(404).json({ message: 'No valid translations found to reject' });
+    }
+
+    const permissionCache: Record<string, boolean> = {};
+    const rejectedList: any[] = [];
+    const cacheInvalidationKeys = new Set<string>();
+    const auditLogs: any[] = [];
+
+    for (const translation of translations) {
+      const projIdStr = translation.projectId.toString();
+
+      if (permissionCache[projIdStr] === undefined) {
+        const membership = await ProjectMember.findOne({ projectId: translation.projectId, userId: req.user!._id });
+        permissionCache[projIdStr] = !!membership && isPrivilegedRole(membership.role);
+      }
+
+      if (!permissionCache[projIdStr]) {
+        return res.status(403).json({ message: 'Forbidden: Only Admins/Owners can reject translations.' });
+      }
+
+      const shouldDelete = deleteRecord || 
+                           translation.requestedAction === REQUEST_ACTIONS.CREATE || 
+                           translation.status === TRANSLATION_STATUS.AI_SUGGESTED;
+
+      if (shouldDelete) {
+        translation.isArchived = true;
+      } else {
+        // Revert logic
+        if (translation.requestedAction === REQUEST_ACTIONS.UPDATE && translation.previousValue) {
+          translation.value = translation.previousValue;
+          translation.status = TRANSLATION_STATUS.APPROVED;
+        } else if (translation.requestedAction === REQUEST_ACTIONS.DELETE) {
+          translation.status = TRANSLATION_STATUS.APPROVED; // Cancel deletion
+        } else {
+          translation.status = TRANSLATION_STATUS.REJECTED; // New translation rejected
+        }
+      }
+
+      translation.requestedBy = undefined as any;
+      translation.requestedAction = undefined as any;
+      translation.previousValue = undefined as any;
+      translation.updatedBy = req.user!._id;
+
+      await translation.save();
+
+      const populated = await Translation.findById(translation._id).populate('requestedBy', 'username email');
+      rejectedList.push(populated || translation);
+
+      cacheInvalidationKeys.add(`sdk:${translation.projectId}:${translation.environment}`);
+
+      auditLogs.push({
+        type: AUDIT_TYPES.TRANSLATION_REJECT,
+        category: AUDIT_CATEGORIES.TRANSLATION,
+        userId: req.user!._id.toString(),
+        projectId: translation.projectId.toString(),
+        entityType: 'Translation',
+        entityId: translation._id.toString(),
+        metadata: { key: translation.key, language: translation.language, environment: translation.environment, deleteRecord: shouldDelete, batch: true },
+      });
+    }
+
+    // Invalidate cache
+    for (const key of cacheInvalidationKeys) {
+      await cacheService.invalidatePattern(key);
+    }
+
+    // Audit logs
+    for (const log of auditLogs) {
+      audit.log(log);
+    }
+
+    res.json({ success: true, count: rejectedList.length, translations: rejectedList });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+

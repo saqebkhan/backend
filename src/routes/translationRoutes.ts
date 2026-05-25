@@ -14,7 +14,9 @@ import {
   rejectTranslation,
   bulkUpload,
   getProjectPendingStats,
-  updateNamespace
+  updateNamespace,
+  batchApproveTranslations,
+  batchRejectTranslations
 } from '../controllers/translationController.js';
 
 const router = express.Router();
@@ -31,6 +33,8 @@ router.post('/snapshot', createSnapshotHandler);
 router.post('/rollback', rollbackHandler);
 router.post('/ai-translate', aiTranslate);
 router.post('/:id/restore', restoreTranslation);
+router.post('/batch/approve', batchApproveTranslations);
+router.post('/batch/reject', batchRejectTranslations);
 router.post('/:id/approve', approveTranslation);
 router.post('/:id/reject', rejectTranslation);
 router.post('/bulk-upload', bulkUpload);
