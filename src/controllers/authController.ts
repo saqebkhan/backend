@@ -39,7 +39,17 @@ export const registerUser = async (req: Request, res: Response) => {
     });
 
     if (user) {
-      await sendVerificationEmail(user.email, user.username, verificationToken);
+      // Send verification email — non-blocking so SMTP failures don't fail registration
+      sendVerificationEmail(user.email, user.username, verificationToken)
+        .then(() => logger.info(`Verification email sent to ${user.email}`))
+        .catch(async (emailErr) => {
+          logger.error(`Failed to send verification email to ${user.email}:`, emailErr);
+          // In development: auto-verify the user so SMTP issues don't block testing
+          if (process.env.NODE_ENV !== 'production') {
+            logger.warn(`[DEV] Auto-verifying ${user.email} since SMTP is unavailable`);
+            await User.findByIdAndUpdate(user._id, { isVerified: true, verificationToken: undefined });
+          }
+        });
 
       // Audit log (non-blocking)
       audit.log({

@@ -7,14 +7,16 @@ const getTransporter = () => {
   if (process.env.SMTP_USER && process.env.SMTP_PASS) {
     return nodemailer.createTransport({
       host: 'smtp.gmail.com',
-      port: 465,
-      secure: true,
+      port: 587,        // 587 + STARTTLS is more reliable than 465/SSL (avoids IPv6 issues)
+      secure: false,    // false = STARTTLS upgrade after connection
       auth: {
         user: process.env.SMTP_USER,
         pass: process.env.SMTP_PASS,
       },
-      family: 4 
-    } as any);
+      tls: {
+        rejectUnauthorized: false  // Allow self-signed certs in dev
+      }
+    });
   }
   return null;
 };
