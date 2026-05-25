@@ -3,6 +3,8 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import User from '../models/User.js';
 import { sendVerificationEmail, sendPasswordResetEmail } from '../services/email.service.js';
+import { audit } from '../services/audit.service.js';
+import { AUDIT_CATEGORIES, AUDIT_TYPES } from '../constants/index.js';
 import { logger } from '../utils/logger.js';
 
 const generateToken = (id: string) => {
@@ -10,7 +12,7 @@ const generateToken = (id: string) => {
 };
 
 export const registerUser = async (req: Request, res: Response) => {
-  const { email, password, name } = req.body;
+  const { email, password, username } = req.body;
   
   try {
     const userExists = await User.findOne({ email });
@@ -19,17 +21,34 @@ export const registerUser = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'User already exists' });
     }
 
+    if (username) {
+      const usernameExists = await User.findOne({ username: new RegExp(`^${username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') });
+      if (usernameExists) {
+        return res.status(400).json({ message: 'Username is already taken' });
+      }
+    } else {
+      return res.status(400).json({ message: 'Username is required' });
+    }
+
     const verificationToken = crypto.randomBytes(32).toString('hex');
     const user = await User.create({ 
       email, 
       password, 
-      name,
+      username,
       verificationToken 
     });
 
     if (user) {
-      await sendVerificationEmail(user.email, user.name, verificationToken);
-      
+      await sendVerificationEmail(user.email, user.username, verificationToken);
+
+      // Audit log (non-blocking)
+      audit.log({
+        type: AUDIT_TYPES.AUTH_REGISTER,
+        category: AUDIT_CATEGORIES.AUTH,
+        userId: user._id.toString(),
+        metadata: { email: user.email },
+      });
+
       res.status(201).json({
         message: 'Registration successful. Please check your email to verify your account.'
       });
@@ -42,13 +61,19 @@ export const registerUser = async (req: Request, res: Response) => {
 };
 
 export const loginUser = async (req: Request, res: Response) => {
-  const { email, password } = req.body;
+  const { username, password } = req.body;
   
   try {
-    const user = await User.findOne({ email });
+    if (!username) {
+      return res.status(400).json({ message: 'Username is required' });
+    }
+
+    // Case-insensitive search for username
+    const escapedUsername = username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const user = await User.findOne({ username: new RegExp(`^${escapedUsername}$`, 'i') });
 
     if (!user || !(await user.comparePassword(password))) {
-      return res.status(401).json({ message: 'Invalid email or password' });
+      return res.status(401).json({ message: 'Invalid username or password' });
     }
 
     if (!user.isVerified) {
@@ -58,9 +83,21 @@ export const loginUser = async (req: Request, res: Response) => {
     res.json({
       _id: user._id,
       email: user.email,
-      name: user.name,
+      username: user.username,
       role: user.role,
-      token: generateToken(user._id as string),
+      token: generateToken(user._id.toString()),
+      companyName: user.companyName || '',
+      companyLogo: user.companyLogo || '',
+      companyTeamSize: user.companyTeamSize || '',
+      hasOnboarded: user.hasOnboarded || false,
+    });
+
+    // Audit log (non-blocking)
+    audit.log({
+      type: AUDIT_TYPES.AUTH_LOGIN,
+      category: AUDIT_CATEGORIES.AUTH,
+      userId: user._id.toString(),
+      metadata: { email: user.email },
     });
   } catch (error: any) {
     res.status(500).json({ message: error.message });
@@ -68,7 +105,7 @@ export const loginUser = async (req: Request, res: Response) => {
 };
 
 export const verifyEmail = async (req: Request, res: Response) => {
-  const { token } = req.query;
+  const token = String(req.query.token || '');
 
   try {
     const user = await User.findOne({ verificationToken: token });
@@ -78,7 +115,7 @@ export const verifyEmail = async (req: Request, res: Response) => {
     }
 
     user.isVerified = true;
-    user.verificationToken = undefined;
+    user.verificationToken = undefined as any;
     await user.save();
 
     res.json({ message: 'Email verified successfully. You can now log in.' });
@@ -116,7 +153,7 @@ export const forgotPassword = async (req: Request, res: Response) => {
     logger.info(`[DEV] Password reset link for ${email}: ${resetLink}`);
 
     // Send email asynchronously to avoid blocking the response and prevent timeouts
-    sendPasswordResetEmail(user.email, user.name, resetToken).catch(error => {
+    sendPasswordResetEmail(user.email, user.username, resetToken).catch(error => {
       logger.error(`Failed to send password reset email to ${email}:`, error);
     });
 
@@ -141,11 +178,43 @@ export const resetPassword = async (req: Request, res: Response) => {
     }
 
     user.password = password;
-    user.resetPasswordToken = undefined;
-    user.resetPasswordExpires = undefined;
+    user.resetPasswordToken = undefined as any;
+    user.resetPasswordExpires = undefined as any;
     await user.save();
 
     res.json({ message: 'Password reset successful. You can now log in with your new password.' });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+export const onboardCompany = async (req: Request, res: Response) => {
+  const { companyName, companyLogo, companyTeamSize } = req.body;
+  const userId = (req as any).user?._id;
+
+  try {
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    user.companyName = companyName || '';
+    user.companyLogo = companyLogo || '';
+    user.companyTeamSize = companyTeamSize || '';
+    user.hasOnboarded = true;
+
+    await user.save();
+
+    res.json({
+      _id: user._id,
+      email: user.email,
+      username: user.username,
+      role: user.role,
+      companyName: user.companyName,
+      companyLogo: user.companyLogo,
+      companyTeamSize: user.companyTeamSize,
+      hasOnboarded: user.hasOnboarded,
+    });
   } catch (error: any) {
     res.status(500).json({ message: error.message });
   }

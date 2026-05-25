@@ -9,7 +9,8 @@ import { createSnapshot, rollbackToVersion } from '../services/versioning.servic
 import { translateText } from '../services/ai.service.js';
 import { sendApprovalEmail } from '../services/email.service.js';
 import { cacheService } from '../services/cache.service.js';
-import { ROLES, TRANSLATION_STATUS, REQUEST_ACTIONS, ENVIRONMENTS } from '../constants/index.js';
+import { audit } from '../services/audit.service.js';
+import { ROLES, TRANSLATION_STATUS, REQUEST_ACTIONS, ENVIRONMENTS, AUDIT_CATEGORIES, AUDIT_TYPES } from '../constants/index.js';
 import { resolveEffectiveMembership, isPrivilegedRole } from '../utils/rbac.js';
 import { logger } from '../utils/logger.js';
 
@@ -58,8 +59,8 @@ export const createTranslation = async (req: AuthRequest, res: Response) => {
         existing.value = value;
         existing.status = status;
         existing.isArchived = false;
-        existing.requestedBy = requestedBy;
-        existing.requestedAction = requestedAction;
+        existing.requestedBy = requestedBy as any;
+        existing.requestedAction = requestedAction as any;
         existing.updatedBy = req.user!._id;
         await existing.save();
         
@@ -91,6 +92,18 @@ export const createTranslation = async (req: AuthRequest, res: Response) => {
     await translation.save();
     await cacheService.invalidatePattern(`sdk:${projectId}:${environment}`);
 
+    // Audit log (non-blocking)
+    audit.log({
+      type: AUDIT_TYPES.TRANSLATION_CREATE,
+      category: AUDIT_CATEGORIES.TRANSLATION,
+      userId: req.user!._id.toString(),
+      projectId,
+      entityType: 'Translation',
+      entityId: translation._id.toString(),
+      newValue: value,
+      metadata: { key, language, namespace, environment, status },
+    });
+
     // Handle Approval Email (Non-blocking)
     if (status === TRANSLATION_STATUS.PENDING_APPROVAL && project) {
       try {
@@ -103,7 +116,7 @@ export const createTranslation = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    await translation.populate('requestedBy', 'name email');
+    await translation.populate('requestedBy', 'username email');
 
     return res.status(201).json(translation);
   } catch (error: any) {
@@ -113,13 +126,14 @@ export const createTranslation = async (req: AuthRequest, res: Response) => {
 };
 
 export const getTranslationsForProject = async (req: AuthRequest, res: Response) => {
-  const { environment = ENVIRONMENTS.DEVELOPMENT } = req.query;
+  const environment = String(req.query.environment || ENVIRONMENTS.DEVELOPMENT);
+  const projectId = req.params.projectId as string;
   const translations = await Translation.find({ 
-    projectId: req.params.projectId,
+    projectId,
     environment,
     isArchived: false
   })
-  .populate('requestedBy', 'name email')
+  .populate('requestedBy', 'username email')
   .lean();
   res.json(translations);
 };
@@ -142,10 +156,10 @@ export const deleteTranslation = async (req: AuthRequest, res: Response) => {
       status: TRANSLATION_STATUS.PENDING_APPROVAL, 
       requestedBy: req.user!._id, 
       requestedAction: REQUEST_ACTIONS.DELETE 
-    }, { new: true }).populate('requestedBy', 'name email');
+    }, { new: true }).populate('requestedBy', 'username email');
     
     // Trigger notification
-    const ownerUser = await User.findById(project?.owner);
+    const ownerUser = await User.findById(project?.owner as any);
     if (ownerUser?.email) {
       sendApprovalEmail(ownerUser.email, project!, { ...translation.toObject(), value: '[REQUESTED DELETION]' } as any).catch(e => logger.error('Delete request email failed:', e));
     }
@@ -156,6 +170,18 @@ export const deleteTranslation = async (req: AuthRequest, res: Response) => {
   // Soft delete for others
   await Translation.findByIdAndUpdate(req.params.id, { isArchived: true });
   await cacheService.invalidatePattern(`sdk:${translation.projectId}:${translation.environment}`);
+
+  // Audit log (non-blocking)
+  audit.log({
+    type: AUDIT_TYPES.TRANSLATION_DELETE,
+    category: AUDIT_CATEGORIES.TRANSLATION,
+    userId: req.user!._id.toString(),
+    projectId: translation.projectId.toString(),
+    entityType: 'Translation',
+    entityId: req.params.id as string,
+    metadata: { key: translation.key, language: translation.language, namespace: translation.namespace, environment: translation.environment },
+  });
+
   res.status(204).send();
 };
 
@@ -187,7 +213,7 @@ export const updateTranslation = async (req: AuthRequest, res: Response) => {
       value, 
       environment: translation.environment,
       isArchived: false,
-      _id: { $ne: req.params.id } 
+      _id: { $ne: req.params.id as string } 
     });
 
     if (existingValue) {
@@ -207,7 +233,7 @@ export const updateTranslation = async (req: AuthRequest, res: Response) => {
       
       // Trigger email
       try {
-        const ownerUser = await User.findById(projectDoc?.owner);
+        const ownerUser = await User.findById(projectDoc?.owner as any);
         if (ownerUser?.email) {
           sendApprovalEmail(ownerUser.email, projectDoc, { ...translation.toObject(), value }).catch(e => logger.error('Email update failed:', e));
         }
@@ -219,7 +245,7 @@ export const updateTranslation = async (req: AuthRequest, res: Response) => {
         req.params.id,
         { value, status, updatedBy: req.user!._id, requestedBy, requestedAction, previousValue },
         { new: true }
-      ).populate('requestedBy', 'name email');
+      ).populate('requestedBy', 'username email');
       if (updated) await cacheService.invalidatePattern(`sdk:${updated.projectId}:${updated.environment}`);
       return res.json(updated);
     }
@@ -231,6 +257,19 @@ export const updateTranslation = async (req: AuthRequest, res: Response) => {
     );
     if (updated) await cacheService.invalidatePattern(`sdk:${updated.projectId}:${updated.environment}`);
 
+    // Audit log (non-blocking)
+    audit.log({
+      type: AUDIT_TYPES.TRANSLATION_UPDATE,
+      category: AUDIT_CATEGORIES.TRANSLATION,
+      userId: req.user!._id.toString(),
+      projectId: translation.projectId.toString(),
+      entityType: 'Translation',
+      entityId: req.params.id as string,
+      oldValue: translation.value,
+      newValue: value,
+      metadata: { key: translation.key, language: translation.language, namespace: translation.namespace, environment: translation.environment },
+    });
+
     res.json(updated);
   } catch (error: any) {
     logger.error('Update Translation Error:', error);
@@ -239,9 +278,10 @@ export const updateTranslation = async (req: AuthRequest, res: Response) => {
 };
 
 export const updateKey = async (req: AuthRequest, res: Response) => {
-  const { projectId, oldKey } = req.params;
+  const projectId = req.params.projectId as string;
+  const oldKey = req.params.oldKey as string;
   const { newKey } = req.body;
-  const { environment = ENVIRONMENTS.DEVELOPMENT } = req.query;
+  const environment = String(req.query.environment || ENVIRONMENTS.DEVELOPMENT);
   
   if (!newKey) return res.status(400).json({ message: 'New key name is required' });
 
@@ -271,12 +311,22 @@ export const updateKey = async (req: AuthRequest, res: Response) => {
 
   await cacheService.invalidatePattern(`sdk:${projectId}:${environment}`);
 
+  // Audit log (non-blocking)
+  audit.log({
+    type: AUDIT_TYPES.KEY_RENAME,
+    category: AUDIT_CATEGORIES.TRANSLATION,
+    userId: req.user!._id.toString(),
+    projectId,
+    metadata: { oldKey, newKey: req.body.newKey, environment, modifiedCount: result.modifiedCount },
+  });
+
   res.json({ message: `Updated ${result.modifiedCount} translations`, modifiedCount: result.modifiedCount });
 };
 
 export const deleteKey = async (req: AuthRequest, res: Response) => {
-  const { projectId, key } = req.params;
-  const { environment = ENVIRONMENTS.DEVELOPMENT } = req.query;
+  const projectId = req.params.projectId as string;
+  const key = req.params.key as string;
+  const environment = String(req.query.environment || ENVIRONMENTS.DEVELOPMENT);
 
   const membership = await ProjectMember.findOne({ projectId, userId: req.user!._id });
   if (!membership || membership.role === ROLES.VIEWER) {
@@ -314,13 +364,23 @@ export const deleteKey = async (req: AuthRequest, res: Response) => {
   const result = await Translation.deleteMany({ projectId, key, environment });
   await cacheService.invalidatePattern(`sdk:${projectId}:${environment}`);
 
+  // Audit log (non-blocking)
+  audit.log({
+    type: AUDIT_TYPES.KEY_DELETE,
+    category: AUDIT_CATEGORIES.TRANSLATION,
+    userId: req.user!._id.toString(),
+    projectId,
+    metadata: { key, environment, deletedCount: result.deletedCount },
+  });
+
   res.json({ message: `Deleted ${result.deletedCount} translations`, deletedCount: result.deletedCount });
 };
 
 export const createSnapshotHandler = async (req: AuthRequest, res: Response) => {
-  const { projectId, version } = req.body;
+  const projectId = req.body.projectId as string;
+  const { version } = req.body;
   try {
-    const snapshot = await createSnapshot(projectId, version, req.user!._id as string);
+    const snapshot = await createSnapshot(projectId, version, req.user!._id.toString());
     res.status(201).json(snapshot);
   } catch (error: any) {
     res.status(500).json({ message: error.message });
@@ -328,9 +388,10 @@ export const createSnapshotHandler = async (req: AuthRequest, res: Response) => 
 };
 
 export const rollbackHandler = async (req: AuthRequest, res: Response) => {
-  const { projectId, version } = req.body;
+  const projectId = req.body.projectId as string;
+  const { version } = req.body;
   try {
-    const result = await rollbackToVersion(projectId, version, req.user!._id as string);
+    const result = await rollbackToVersion(projectId, version, req.user!._id.toString());
     res.json(result);
   } catch (error: any) {
     res.status(500).json({ message: error.message });
@@ -345,7 +406,18 @@ export const aiTranslate = async (req: AuthRequest, res: Response) => {
   }
 
   try {
+    const startTime = Date.now();
     const translations = await translateText(text, targetLanguages, sourceLanguage);
+    const durationMs = Date.now() - startTime;
+
+    // Batch audit log (non-blocking)
+    audit.logBatch({
+      type: AUDIT_TYPES.AI_TRANSLATE,
+      category: AUDIT_CATEGORIES.AI,
+      userId: req.user!._id.toString(),
+      metadata: { targetLanguages, keysCount: targetLanguages.length, durationMs },
+    });
+
     res.json(translations);
   } catch (error: any) {
     res.status(500).json({ message: error.message });
@@ -372,11 +444,23 @@ export const approveTranslation = async (req: AuthRequest, res: Response) => {
   }
   
   translation.status = TRANSLATION_STATUS.APPROVED;
-  translation.requestedBy = undefined;
-  translation.requestedAction = undefined;
+  translation.requestedBy = undefined as any;
+  translation.requestedAction = undefined as any;
   translation.updatedBy = req.user!._id;
   await translation.save();
   await cacheService.invalidatePattern(`sdk:${translation.projectId}:${translation.environment}`);
+
+  // Audit log (non-blocking)
+  audit.log({
+    type: AUDIT_TYPES.TRANSLATION_APPROVE,
+    category: AUDIT_CATEGORIES.TRANSLATION,
+    userId: req.user!._id.toString(),
+    projectId: translation.projectId.toString(),
+    entityType: 'Translation',
+    entityId: translation._id.toString(),
+    metadata: { key: translation.key, language: translation.language, environment: translation.environment },
+  });
+
   res.json(translation);
 };
 
@@ -404,14 +488,25 @@ export const rejectTranslation = async (req: AuthRequest, res: Response) => {
     }
   }
 
-  translation.requestedBy = undefined;
-  translation.requestedAction = undefined;
-  translation.previousValue = undefined;
+  translation.requestedBy = undefined as any;
+  translation.requestedAction = undefined as any;
+  translation.previousValue = undefined as any;
   translation.updatedBy = req.user!._id;
   await translation.save();
   await cacheService.invalidatePattern(`sdk:${translation.projectId}:${translation.environment}`);
-  
-  const populated = await Translation.findById(translation._id).populate('requestedBy', 'name email');
+
+  // Audit log (non-blocking)
+  audit.log({
+    type: AUDIT_TYPES.TRANSLATION_REJECT,
+    category: AUDIT_CATEGORIES.TRANSLATION,
+    userId: req.user!._id.toString(),
+    projectId: translation.projectId.toString(),
+    entityType: 'Translation',
+    entityId: translation._id.toString(),
+    metadata: { key: translation.key, language: translation.language, environment: translation.environment, deleteRecord },
+  });
+
+  const populated = await Translation.findById(translation._id).populate('requestedBy', 'username email');
   res.json(populated || translation);
 };
 
@@ -431,45 +526,70 @@ export const bulkUpload = async (req: AuthRequest, res: Response) => {
     }
 
     // Restricted Governance
-    let status = TRANSLATION_STATUS.APPROVED;
+    let status: string = TRANSLATION_STATUS.APPROVED;
     const isRestricted = project?.restrictedEnvironments?.includes(environment);
     if (isRestricted && !isPrivilegedRole(membership.role)) {
       status = TRANSLATION_STATUS.PENDING_APPROVAL;
     }
 
     const results = [];
-    let skippedCount = 0;
+    let updatedCount = 0;
 
     for (const [lang, keys] of Object.entries(data)) {
       if (typeof keys !== 'object') continue;
       
-      for (const [key, value] of Object.entries(keys as object)) {
-        // Check for duplicate key/lang combo
-        const existing = await Translation.findOne({ projectId, language: lang, key, environment, isArchived: false });
+      for (const [rawKey, value] of Object.entries(keys as object)) {
+        // --- BUG FIX 1: Parse namespace from colon-notation ---
+        // "nav:how_it_works" → namespace="nav", key="how_it_works"
+        // "auth.login.title" → namespace="common", key="auth.login.title" (dot-only, no colon)
+        let namespace = 'common';
+        let key = rawKey;
+        const colonIdx = rawKey.indexOf(':');
+        if (colonIdx > 0) {
+          namespace = rawKey.slice(0, colonIdx);
+          key = rawKey.slice(colonIdx + 1);
+        }
+
+        // --- BUG FIX 2: Merge on duplicate (upsert) instead of skip ---
+        // findOneAndUpdate with upsert creates if missing, updates if existing
+        const existing = await Translation.findOne({ projectId, language: lang, key, namespace, environment, isArchived: false });
         
         if (existing) {
-          skippedCount++;
-          continue;
-        }
-
-        // Check for duplicate value
-        const existingValue = await Translation.findOne({ projectId, language: lang, value, environment, isArchived: false });
-        if (existingValue) {
-          skippedCount++;
-          continue;
-        }
-
-        const translation = await Translation.findOneAndUpdate(
-          { projectId, language: lang, key, environment, namespace: 'common' },
-          { value, status, updatedBy: req.user!._id, isArchived: false },
-          { upsert: true, new: true, setDefaultsOnInsert: true }
-        );
-        if (!translation.createdBy) {
-          translation.createdBy = req.user!._id;
+          // Merge: update value of existing translation
+          existing.value = value as string;
+          existing.status = status as any;
+          existing.updatedBy = req.user!._id;
+          await existing.save();
+          updatedCount++;
+          results.push(existing);
+        } else {
+          // Insert new translation
+          const translation = new Translation({
+            projectId,
+            language: lang,
+            namespace,
+            key,
+            value,
+            environment,
+            status,
+            createdBy: req.user!._id,
+            updatedBy: req.user!._id,
+            isArchived: false,
+          });
           await translation.save();
+          results.push(translation);
         }
-        results.push(translation);
       }
+    }
+
+    // --- BUG FIX 4: Register new languages into project.languages ---
+    const newLanguagesToRegister: string[] = req.body.newLanguagesToRegister || [];
+    if (newLanguagesToRegister.length > 0 && project) {
+      await Project.findByIdAndUpdate(
+        projectId,
+        { $addToSet: { languages: { $each: newLanguagesToRegister } } }
+      );
+      logger.info(`Bulk upload registered new languages [${newLanguagesToRegister.join(', ')}] to project ${projectId}`);
     }
 
     // Trigger one notification for the whole batch if pending
@@ -489,10 +609,23 @@ export const bulkUpload = async (req: AuthRequest, res: Response) => {
       await cacheService.invalidatePattern(`sdk:${projectId}:${environment}`);
     }
 
+    const insertedCount = results.length - updatedCount;
+
+    // Batch audit log (non-blocking — single entry for the whole import)
+    audit.logBatch({
+      type: AUDIT_TYPES.BULK_UPLOAD,
+      category: AUDIT_CATEGORIES.IMPORT_EXPORT,
+      userId: req.user!._id.toString(),
+      projectId,
+      metadata: { environment, insertedCount, updatedCount, newLanguages: newLanguagesToRegister, status },
+    });
+
     res.status(201).json({ 
-      message: `Successfully imported ${results.length} keys. Skipped ${skippedCount} duplicates.`, 
-      count: results.length, 
-      skippedCount,
+      message: `Successfully imported ${insertedCount} new keys and merged ${updatedCount} existing keys.`, 
+      count: results.length,
+      insertedCount,
+      updatedCount,
+      newLanguagesRegistered: newLanguagesToRegister,
       status 
     });
   } catch (error: any) {
@@ -508,7 +641,7 @@ export const getProjectPendingStats = async (req: AuthRequest, res: Response) =>
     const stats = await Translation.aggregate([
       { 
         $match: { 
-          projectId: new mongoose.Types.ObjectId(projectId), 
+          projectId: new mongoose.Types.ObjectId(projectId as string), 
           status: TRANSLATION_STATUS.PENDING_APPROVAL,
           isArchived: false 
         } 

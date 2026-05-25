@@ -17,6 +17,7 @@ import projectRoutes from './routes/projectRoutes.js';
 import sdkRoutes from './routes/sdkRoutes.js';
 import translationRoutes from './routes/translationRoutes.js';
 import invitationRoutes from './routes/invitationRoutes.js';
+import auditRoutes from './routes/auditRoutes.js';
 
 const app = express();
 
@@ -37,6 +38,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/projects', protect, projectRoutes);
 app.use('/api/translations', protect, translationRoutes);
 app.use('/api/invitations', invitationRoutes);
+app.use('/api/audit', protect, auditRoutes);
 
 // SDK APIs (Public with API Key)
 app.use('/api/v1/sdk', sdkLimiter, apiKeyProtect, setCacheHeaders(300), sdkRoutes);

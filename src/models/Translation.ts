@@ -1,6 +1,16 @@
 import mongoose, { Schema, Document } from 'mongoose';
 import { TRANSLATION_STATUS, REQUEST_ACTIONS, ENVIRONMENTS, DEFAULT_NAMESPACE } from '../constants/index.js';
 
+export interface ITranslationContext {
+  sourceFile?: string;
+  componentName?: string;
+  route?: string;
+  lineNumber?: number;
+  gitBranch?: string;
+  usageCount?: number;
+  description?: string;
+}
+
 export interface ITranslation extends Document {
   projectId: mongoose.Types.ObjectId;
   language: string;
@@ -15,6 +25,8 @@ export interface ITranslation extends Document {
   requestedBy?: mongoose.Types.ObjectId;
   requestedAction?: typeof REQUEST_ACTIONS[keyof typeof REQUEST_ACTIONS];
   previousValue?: string;
+  /** Future-ready: populated by SDK/CLI tooling. Not surfaced in MVP UI. */
+  context?: ITranslationContext;
 }
 
 const TranslationSchema: Schema = new Schema({
@@ -30,7 +42,16 @@ const TranslationSchema: Schema = new Schema({
   createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
   updatedBy: { type: Schema.Types.ObjectId, ref: 'User' },
   requestedBy: { type: Schema.Types.ObjectId, ref: 'User' },
-  requestedAction: { type: String, enum: Object.values(REQUEST_ACTIONS) }
+  requestedAction: { type: String, enum: Object.values(REQUEST_ACTIONS) },
+  context: {
+    sourceFile: String,
+    componentName: String,
+    route: String,
+    lineNumber: Number,
+    gitBranch: String,
+    usageCount: Number,
+    description: String,
+  },
 }, { timestamps: true });
 
 // Index for optimized fetching

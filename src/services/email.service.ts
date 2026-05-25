@@ -14,7 +14,7 @@ const getTransporter = () => {
         pass: process.env.SMTP_PASS,
       },
       family: 4 
-    });
+    } as any);
   }
   return null;
 };

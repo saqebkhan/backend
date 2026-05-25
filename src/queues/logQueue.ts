@@ -1,12 +1,12 @@
 import { Queue, Worker } from 'bullmq';
-import IORedis from 'ioredis';
-import MissingTranslation from '../models/MissingTranslation';
+import { Redis } from 'ioredis';
+import MissingTranslation from '../models/MissingTranslation.js';
 
-const connection = new IORedis(process.env.REDIS_URL || 'redis://localhost:6379', {
+const connection = new Redis(process.env.REDIS_URL || 'redis://localhost:6379', {
   maxRetriesPerRequest: null,
   lazyConnect: true, // Don't connect immediately
   enableOfflineQueue: false, // Don't queue commands if offline
-  retryStrategy: (times) => {
+  retryStrategy: (times: number) => {
     if (times > 3) {
       // Stop retrying after 3 attempts in development
       return null;
@@ -15,7 +15,7 @@ const connection = new IORedis(process.env.REDIS_URL || 'redis://localhost:6379'
   }
 });
 
-connection.on('error', (err) => {
+connection.on('error', (err: any) => {
   // Only log if it's not a connection refused error, or log it once
   if (err.code !== 'ECONNREFUSED') {
     console.error('Redis Error:', err.message);

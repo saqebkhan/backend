@@ -1,3 +1,5 @@
+import { Request, Response } from 'express';
+import { AuthRequest } from '../middleware/auth.js';
 import Project from '../models/Project.js';
 import MissingTranslation from '../models/MissingTranslation.js';
 import User from '../models/User.js';
@@ -9,9 +11,10 @@ import { generateApiKey, decrypt, rotateApiKey } from '../services/apiKey.servic
 import { sendInvitationEmail } from '../services/email.service.js';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
-import { ROLES, INVITATION_STATUS, API_KEY_STATUS, ENVIRONMENTS, API_KEY_PERMISSIONS, TRANSLATION_STATUS, REQUEST_ACTIONS } from '../constants/index.js';
+import { ROLES, INVITATION_STATUS, API_KEY_STATUS, ENVIRONMENTS, API_KEY_PERMISSIONS, TRANSLATION_STATUS, REQUEST_ACTIONS, AUDIT_TYPES, AUDIT_CATEGORIES, AUDIT_SEVERITY } from '../constants/index.js';
 import { isPrivilegedRole } from '../utils/rbac.js';
 import { logger } from '../utils/logger.js';
+import { audit } from '../services/audit.service.js';
 
 export const createProject = async (req: AuthRequest, res: Response) => {
   const { name, description, defaultLanguage } = req.body;
@@ -31,7 +34,7 @@ export const createProject = async (req: AuthRequest, res: Response) => {
 
   // Automatically generate an initial development read-only key
   const { rawKey } = await generateApiKey(
-    project._id as string,
+    project._id.toString(),
     'Initial Development Key',
     API_KEY_PERMISSIONS.READ_ONLY,
     ENVIRONMENTS.DEVELOPMENT
@@ -48,7 +51,7 @@ export const getProjects = async (req: AuthRequest, res: Response) => {
 };
 
 export const getProjectKeys = async (req: AuthRequest, res: Response) => {
-  const projectId = req.params.id;
+  const projectId = req.params.id as string;
   const requesterMembership = await ProjectMember.findOne({ projectId, userId: req.user!._id });
   const isPrivileged = requesterMembership && (requesterMembership.role === ROLES.OWNER || requesterMembership.role === ROLES.ADMIN);
 
@@ -75,7 +78,7 @@ export const getProjectKeys = async (req: AuthRequest, res: Response) => {
       };
     }
 
-    const keyObj = key.toObject();
+    const keyObj = key.toObject() as any;
     if (!keyObj.encryptedKey) {
       keyObj.key = 'Legacy Key (Regenerate to View)';
     } else {
@@ -94,13 +97,9 @@ export const getProjectKeys = async (req: AuthRequest, res: Response) => {
 
 export const createNewKey = async (req: AuthRequest, res: Response) => {
   const { environment, permission = API_KEY_PERMISSIONS.READ_ONLY } = req.body;
-  const projectId = req.params.id;
+  const projectId = req.params.id as string;
   const project = await Project.findById(projectId);
   if (!project) return res.status(404).json({ message: 'Project not found' });
-
-  if (!environment || !project.environments.includes(environment)) {
-    return res.status(400).json({ message: 'Valid environment from project list is required' });
-  }
 
   // Check if a key already exists for this environment
   const existingKey = await ApiKey.findOne({ projectId, environment });
@@ -125,7 +124,7 @@ export const createNewKey = async (req: AuthRequest, res: Response) => {
 
 export const addEnvironment = async (req: AuthRequest, res: Response) => {
   const { name } = req.body;
-  const projectId = req.params.id;
+  const projectId = req.params.id as string;
 
   if (!name || name.trim() === '') {
     return res.status(400).json({ message: 'Environment name is required' });
@@ -139,15 +138,26 @@ export const addEnvironment = async (req: AuthRequest, res: Response) => {
     return res.status(400).json({ message: 'Environment already exists' });
   }
 
-  project.environments.push(name.trim());
+  const cleanName = name.trim();
+  project.environments.push(cleanName);
   await project.save();
+
+  // Fire-and-forget log
+  audit.log({
+    type: AUDIT_TYPES.ENV_CREATE,
+    category: AUDIT_CATEGORIES.PROJECT,
+    severity: AUDIT_SEVERITY.INFO,
+    userId: req.user!._id.toString(),
+    projectId,
+    metadata: { environment: cleanName }
+  });
 
   res.status(201).json(project.environments);
 };
 
 export const removeEnvironment = async (req: AuthRequest, res: Response) => {
-  const { name } = req.params;
-  const projectId = req.params.id;
+  const name = req.params.name as string;
+  const projectId = req.params.id as string;
 
   if (name === ENVIRONMENTS.DEVELOPMENT) {
     return res.status(400).json({ message: 'Cannot delete the default DEVELOPMENT environment' });
@@ -167,12 +177,22 @@ export const removeEnvironment = async (req: AuthRequest, res: Response) => {
   // Cleanup: Delete API keys for this environment
   await ApiKey.deleteMany({ projectId, environment: name });
 
+  // Fire-and-forget log
+  audit.log({
+    type: AUDIT_TYPES.ENV_DELETE,
+    category: AUDIT_CATEGORIES.PROJECT,
+    severity: AUDIT_SEVERITY.WARNING,
+    userId: req.user!._id.toString(),
+    projectId,
+    metadata: { environment: name }
+  });
+
   res.json({ message: 'Environment removed', environments: project.environments });
 };
 
 export const toggleEnvironmentRestriction = async (req: AuthRequest, res: Response) => {
-  const { name } = req.params;
-  const projectId = req.params.id;
+  const name = req.params.name as string;
+  const projectId = req.params.id as string;
   const { restrict } = req.body;
 
   const project = await Project.findById(projectId);
@@ -191,6 +211,17 @@ export const toggleEnvironmentRestriction = async (req: AuthRequest, res: Respon
   }
 
   await project.save();
+
+  // Fire-and-forget log using env_create (since it is an env setting change)
+  audit.log({
+    type: AUDIT_TYPES.ENV_CREATE,
+    category: AUDIT_CATEGORIES.PROJECT,
+    severity: AUDIT_SEVERITY.WARNING,
+    userId: req.user!._id.toString(),
+    projectId,
+    metadata: { environment: name, restricted: restrict }
+  });
+
   res.json({ message: `Environment ${restrict ? 'restricted' : 'unrestricted'}`, restrictedEnvironments: project.restrictedEnvironments });
 };
 
@@ -208,11 +239,14 @@ export const updateProject = async (req: AuthRequest, res: Response) => {
 
 export const inviteMember = async (req: AuthRequest, res: Response) => {
   const { email, role } = req.body;
-  const projectId = req.params.id;
+  const projectId = req.params.id as string;
 
   // Check if already a member
-  const existingMember = await ProjectMember.findOne({ projectId, userId: (await User.findOne({ email }))?._id });
-  if (existingMember) return res.status(400).json({ message: 'User is already a member' });
+  const invitedUser = await User.findOne({ email });
+  if (invitedUser) {
+    const existingMember = await ProjectMember.findOne({ projectId, userId: invitedUser._id });
+    if (existingMember) return res.status(400).json({ message: 'User is already a member' });
+  }
 
   // Create invitation
   const token = crypto.randomBytes(32).toString('hex');
@@ -226,6 +260,16 @@ export const inviteMember = async (req: AuthRequest, res: Response) => {
 
   // Fetch project name for the email
   const project = await Project.findById(projectId);
+
+  // Fire-and-forget log
+  audit.log({
+    type: AUDIT_TYPES.MEMBER_INVITE,
+    category: AUDIT_CATEGORIES.PROJECT,
+    severity: AUDIT_SEVERITY.INFO,
+    userId: req.user!._id.toString(),
+    projectId,
+    metadata: { email, role }
+  });
 
   // Send the invitation email
   try {
@@ -241,12 +285,13 @@ export const inviteMember = async (req: AuthRequest, res: Response) => {
 };
 
 export const getProjectMembers = async (req: AuthRequest, res: Response) => {
-  const members = await ProjectMember.find({ projectId: req.params.id }).populate('userId', 'email name');
+  const projectId = req.params.id as string;
+  const members = await ProjectMember.find({ projectId }).populate('userId', 'email username');
   res.json(members);
 };
 
 export const acceptInvitation = async (req: AuthRequest, res: Response) => {
-  const { token } = req.params;
+  const token = req.params.token as string;
   const invitation = await Invitation.findOne({ token, status: INVITATION_STATUS.PENDING });
 
   if (!invitation) {
@@ -271,7 +316,7 @@ export const acceptInvitation = async (req: AuthRequest, res: Response) => {
 };
 
 export const getInvitation = async (req: Request, res: Response) => {
-  const { token } = req.params;
+  const token = req.params.token as string;
   const invitation = await Invitation.findOne({ token, status: INVITATION_STATUS.PENDING }).populate('projectId', 'name');
 
   if (!invitation) {
@@ -282,12 +327,20 @@ export const getInvitation = async (req: Request, res: Response) => {
 };
 
 export const joinByInvitation = async (req: Request, res: Response) => {
-  const { token } = req.params;
-  const { name, password } = req.body;
+  const token = req.params.token as string;
+  const { username, password } = req.body;
   
   const invitation = await Invitation.findOne({ token, status: INVITATION_STATUS.PENDING });
   if (!invitation) {
     return res.status(404).json({ message: 'Invitation not found' });
+  }
+
+  // Validate username uniqueness if provided
+  if (username) {
+    const usernameExists = await User.findOne({ username: new RegExp(`^${username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') });
+    if (usernameExists && usernameExists.email !== invitation.email) {
+      return res.status(400).json({ message: 'Username is already taken' });
+    }
   }
 
   // Create or Update user
@@ -296,14 +349,14 @@ export const joinByInvitation = async (req: Request, res: Response) => {
     user = await User.create({
       email: invitation.email,
       password,
-      name: name || invitation.email.split('@')[0],
+      username: username || invitation.email.split('@')[0],
       isVerified: true
     });
   } else {
     // If user exists, update their password and mark as verified
     user.password = password;
     user.isVerified = true;
-    if (name) user.name = name;
+    if (username) user.username = username;
     await user.save();
   }
 
@@ -323,12 +376,13 @@ export const joinByInvitation = async (req: Request, res: Response) => {
   res.json({ 
     message: 'Welcome to the team!', 
     projectId: invitation.projectId,
-    user: { _id: user._id, email: user.email, name: user.name, token: jwtToken }
+    user: { _id: user._id, email: user.email, username: user.username, token: jwtToken }
   });
 };
 
 export const updateMemberRole = async (req: AuthRequest, res: Response) => {
-  const { id: projectId, memberId } = req.params;
+  const projectId = req.params.id as string;
+  const memberId = req.params.memberId as string;
   const { role } = req.body;
 
   // RBAC Check: Only Admin/Owner can change roles
@@ -340,11 +394,22 @@ export const updateMemberRole = async (req: AuthRequest, res: Response) => {
   const member = await ProjectMember.findByIdAndUpdate(memberId, { role }, { new: true });
   if (!member) return res.status(404).json({ message: 'Member not found' });
 
+  // Fire-and-forget log
+  audit.log({
+    type: AUDIT_TYPES.MEMBER_INVITE, // or a more custom type if desired, keeping consistent
+    category: AUDIT_CATEGORIES.PROJECT,
+    severity: AUDIT_SEVERITY.INFO,
+    userId: req.user!._id.toString(),
+    projectId,
+    metadata: { memberId, role }
+  });
+
   res.json(member);
 };
 
 export const removeMember = async (req: AuthRequest, res: Response) => {
-  const { id: projectId, memberId } = req.params;
+  const projectId = req.params.id as string;
+  const memberId = req.params.memberId as string;
 
   // RBAC Check: Only Admin/Owner can remove members
   const requesterMembership = await ProjectMember.findOne({ projectId, userId: req.user!._id });
@@ -360,11 +425,23 @@ export const removeMember = async (req: AuthRequest, res: Response) => {
   }
 
   await ProjectMember.findByIdAndDelete(memberId);
+
+  // Fire-and-forget log
+  audit.log({
+    type: AUDIT_TYPES.MEMBER_REMOVE,
+    category: AUDIT_CATEGORIES.PROJECT,
+    severity: AUDIT_SEVERITY.WARNING,
+    userId: req.user!._id.toString(),
+    projectId,
+    metadata: { memberId, userId: member.userId }
+  });
+
   res.json({ message: 'Member removed from project' });
 };
 
 export const deleteApiKey = async (req: AuthRequest, res: Response) => {
-  const { id: projectId, keyId } = req.params;
+  const projectId = req.params.id as string;
+  const keyId = req.params.keyId as string;
 
   // RBAC Check
   const requesterMembership = await ProjectMember.findOne({ projectId, userId: req.user!._id });
@@ -375,11 +452,22 @@ export const deleteApiKey = async (req: AuthRequest, res: Response) => {
   const key = await ApiKey.findOneAndDelete({ _id: keyId, projectId });
   if (!key) return res.status(404).json({ message: 'API Key not found' });
 
+  // Fire-and-forget log
+  audit.log({
+    type: AUDIT_TYPES.KEY_DELETE,
+    category: AUDIT_CATEGORIES.PROJECT,
+    severity: AUDIT_SEVERITY.WARNING,
+    userId: req.user!._id.toString(),
+    projectId,
+    metadata: { keyId, keyName: key.name, environment: key.environment }
+  });
+
   res.json({ message: 'API Key deleted successfully' });
 };
 
 export const rotateKey = async (req: AuthRequest, res: Response) => {
-  const { id: projectId, keyId } = req.params;
+  const projectId = req.params.id as string;
+  const keyId = req.params.keyId as string;
 
   // RBAC Check
   const requesterMembership = await ProjectMember.findOne({ projectId, userId: req.user!._id });
@@ -389,6 +477,17 @@ export const rotateKey = async (req: AuthRequest, res: Response) => {
 
   try {
     const { rawKey, apiKey } = await rotateApiKey(keyId);
+
+    // Fire-and-forget log
+    audit.log({
+      type: AUDIT_TYPES.KEY_RENAME,
+      category: AUDIT_CATEGORIES.PROJECT,
+      severity: AUDIT_SEVERITY.INFO,
+      userId: req.user!._id.toString(),
+      projectId,
+      metadata: { keyId, keyName: apiKey.name, environment: apiKey.environment }
+    });
+
     res.json({ rawKey, apiKey });
   } catch (err: any) {
     res.status(400).json({ message: err.message });
@@ -396,7 +495,7 @@ export const rotateKey = async (req: AuthRequest, res: Response) => {
 };
 export const getContentGaps = async (req: AuthRequest, res: Response) => {
   try {
-    const projectId = req.params.id;
+    const projectId = req.params.id as string;
     const project = await Project.findById(projectId);
     if (!project) return res.status(404).json({ message: 'Project not found' });
 
@@ -408,8 +507,9 @@ export const getContentGaps = async (req: AuthRequest, res: Response) => {
     // Group by key
     const keyGroups: Record<string, string[]> = {};
     translations.forEach(t => {
+      if (!t.key) return;
       if (!keyGroups[t.key]) keyGroups[t.key] = [];
-      keyGroups[t.key].push(t.language);
+      keyGroups[t.key]!.push(t.language);
     });
 
     const gaps: any[] = [];
@@ -435,7 +535,7 @@ export const getContentGaps = async (req: AuthRequest, res: Response) => {
 
 export const getMissingKeys = async (req: AuthRequest, res: Response) => {
   try {
-    const projectId = req.params.id;
+    const projectId = req.params.id as string;
     const missingKeys = await MissingTranslation.find({ projectId })
       .sort({ count: -1 }) // Most frequent first
       .limit(50);
@@ -446,7 +546,7 @@ export const getMissingKeys = async (req: AuthRequest, res: Response) => {
 };
 export const getKeyMissingEnvironments = async (req: AuthRequest, res: Response) => {
   try {
-    const { id: projectId } = req.params;
+    const projectId = req.params.id as string;
     const { key, namespace } = req.query;
     const project = await Project.findById(projectId);
     if (!project) return res.status(404).json({ message: 'Project not found' });
@@ -454,8 +554,8 @@ export const getKeyMissingEnvironments = async (req: AuthRequest, res: Response)
     // Find environments where this key exists
     const existingEnvs = await Translation.distinct('environment', {
       projectId,
-      key,
-      namespace,
+      key: key as string,
+      namespace: namespace as string,
       isArchived: false
     });
 
@@ -468,7 +568,7 @@ export const getKeyMissingEnvironments = async (req: AuthRequest, res: Response)
 
 export const duplicateKeyToEnvironment = async (req: AuthRequest, res: Response) => {
   try {
-    const { id: projectId } = req.params;
+    const projectId = req.params.id as string;
     const { key, namespace, sourceEnv, targetEnv } = req.body;
 
     const project = await Project.findById(projectId);
@@ -498,7 +598,7 @@ export const duplicateKeyToEnvironment = async (req: AuthRequest, res: Response)
 
     // Prepare duplicates for target env
     const duplicates = sourceTranslations.map(t => {
-      const obj = t.toObject();
+      const obj = t.toObject() as any;
       delete obj._id;
       delete obj.createdAt;
       delete obj.updatedAt;
@@ -509,8 +609,8 @@ export const duplicateKeyToEnvironment = async (req: AuthRequest, res: Response)
         ...obj,
         environment: targetEnv,
         status: newStatus,
-        requestedAction: forcePending ? REQUEST_ACTIONS.CREATE : undefined,
-        requestedBy: forcePending ? req.user!._id : undefined
+        requestedAction: forcePending ? REQUEST_ACTIONS.CREATE : undefined as any,
+        requestedBy: forcePending ? req.user!._id : undefined as any
       };
     });
 
