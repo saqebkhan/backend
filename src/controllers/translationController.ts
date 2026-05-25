@@ -323,6 +323,50 @@ export const updateKey = async (req: AuthRequest, res: Response) => {
   res.json({ message: `Updated ${result.modifiedCount} translations`, modifiedCount: result.modifiedCount });
 };
 
+export const updateNamespace = async (req: AuthRequest, res: Response) => {
+  const projectId = req.params.projectId as string;
+  const { key, oldNamespace, newNamespace } = req.body;
+  const environment = String(req.query.environment || ENVIRONMENTS.DEVELOPMENT);
+
+  if (!key || !oldNamespace || !newNamespace) {
+    return res.status(400).json({ message: 'Key, oldNamespace, and newNamespace are required' });
+  }
+
+  const membership = await ProjectMember.findOne({ projectId, userId: req.user!._id });
+  if (!membership || membership.role === ROLES.VIEWER) {
+    return res.status(403).json({ message: 'Forbidden' });
+  }
+
+  const project = await Project.findById(projectId);
+  const isRestricted = project?.restrictedEnvironments?.includes(environment);
+
+  if (isRestricted && !isPrivilegedRole(membership.role)) {
+    return res.status(403).json({ message: 'Only Admins can rename namespaces in restricted environments.' });
+  }
+
+  const existing = await Translation.findOne({ projectId, key, namespace: newNamespace, environment, isArchived: false });
+  if (existing) {
+    return res.status(409).json({ message: `Key "${key}" already exists in namespace "${newNamespace}".` });
+  }
+
+  const result = await Translation.updateMany(
+    { projectId, key, namespace: oldNamespace, environment },
+    { namespace: newNamespace, updatedBy: req.user!._id }
+  );
+
+  await cacheService.invalidatePattern(`sdk:${projectId}:${environment}`);
+
+  audit.log({
+    type: AUDIT_TYPES.KEY_RENAME,
+    category: AUDIT_CATEGORIES.TRANSLATION,
+    userId: req.user!._id.toString(),
+    projectId,
+    metadata: { key, oldNamespace, newNamespace, environment, modifiedCount: result.modifiedCount },
+  });
+
+  res.json({ message: `Updated ${result.modifiedCount} translations`, modifiedCount: result.modifiedCount });
+};
+
 export const deleteKey = async (req: AuthRequest, res: Response) => {
   const projectId = req.params.projectId as string;
   const key = req.params.key as string;

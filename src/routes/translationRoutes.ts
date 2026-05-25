@@ -13,7 +13,8 @@ import {
   approveTranslation,
   rejectTranslation,
   bulkUpload,
-  getProjectPendingStats
+  getProjectPendingStats,
+  updateNamespace
 } from '../controllers/translationController.js';
 
 const router = express.Router();
@@ -24,6 +25,7 @@ router.get('/project/:projectId/pending-stats', getProjectPendingStats);
 router.put('/:id', updateTranslation);
 router.delete('/:id', deleteTranslation);
 router.put('/project/:projectId/key/:oldKey', updateKey);
+router.put('/project/:projectId/namespace', updateNamespace);
 router.delete('/project/:projectId/key/:key', deleteKey);
 router.post('/snapshot', createSnapshotHandler);
 router.post('/rollback', rollbackHandler);
