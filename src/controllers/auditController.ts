@@ -146,6 +146,43 @@ export const getTranslationHistory = async (req: AuthRequest, res: Response) => 
 };
 
 /**
+ * GET /api/audit/project/:projectId/key/:key
+ * Returns audit history for all events touching a specific key (create, update, approve, reject, rename, delete).
+ */
+export const getKeyHistory = async (req: AuthRequest, res: Response) => {
+  try {
+    const { projectId, key } = req.params as { projectId: string; key: string };
+    const { limit: limitParam } = req.query;
+    const limit = Math.min(parseInt(limitParam as string || '100', 10), 200);
+
+    // RBAC: must be project member
+    const membership = await ProjectMember.findOne({ projectId, userId: req.user!._id });
+    if (!membership) return res.status(403).json({ message: 'Forbidden' });
+
+    const decodedKey = decodeURIComponent(key);
+
+    // Fetch logs where the key appears in metadata.key OR metadata.oldKey (renames)
+    const logs = await AuditLog.find({
+      projectId: new mongoose.Types.ObjectId(projectId),
+      $or: [
+        { 'metadata.key': decodedKey },
+        { 'metadata.oldKey': decodedKey },
+        { 'metadata.newKey': decodedKey },
+      ]
+    })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .populate('userId', 'name email username')
+      .lean();
+
+    res.json({ logs });
+  } catch (err: any) {
+    logger.error('getKeyHistory error:', err);
+    res.status(500).json({ message: err.message });
+  }
+};
+
+/**
  * GET /api/audit/app
  * Admin-only: system-level events (auth, api_failure).
  * Query: severity, category, search, startDate, endDate, cursor, limit
