@@ -1,6 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
 
-export type HardcodedStatus = 'detected' | 'resolved' | 'dismissed';
+export type HardcodedStatus = 'detected' | 'resolved' | 'dismissed' | 'applied';
 
 export interface IHardcodedString extends Document {
   projectId: mongoose.Types.ObjectId;
@@ -9,6 +9,7 @@ export interface IHardcodedString extends Document {
   line: number;
   context: string;
   suggestedKey: string;
+  resolvedKey?: string;
   status: HardcodedStatus;
   detectedAt: Date;
   resolvedAt?: Date;
@@ -21,7 +22,8 @@ const HardcodedStringSchema: Schema = new Schema({
   line:         { type: Number, required: true, default: 0 },
   context:      { type: String, default: '' },
   suggestedKey: { type: String, default: '' },
-  status:       { type: String, enum: ['detected', 'resolved', 'dismissed'], default: 'detected', index: true },
+  resolvedKey:  { type: String },
+  status:       { type: String, enum: ['detected', 'resolved', 'dismissed', 'applied'], default: 'detected', index: true },
   detectedAt:   { type: Date, default: Date.now },
   resolvedAt:   { type: Date },
 }, {

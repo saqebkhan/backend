@@ -649,13 +649,19 @@ export const getHardcodedStrings = async (req: AuthRequest, res: Response) => {
 export const updateHardcodedStringStatus = async (req: AuthRequest, res: Response) => {
   try {
     const { itemId } = req.params;
-    const { status } = req.body as { status: 'resolved' | 'dismissed' };
+    const { status, resolvedKey } = req.body as { status: 'resolved' | 'dismissed', resolvedKey?: string };
     if (!['resolved', 'dismissed'].includes(status)) {
       return res.status(400).json({ message: 'status must be resolved or dismissed' });
     }
+    
+    const updateData: any = { status, resolvedAt: new Date() };
+    if (status === 'resolved' && resolvedKey) {
+      updateData.resolvedKey = resolvedKey;
+    }
+
     const item = await HardcodedString.findByIdAndUpdate(
       itemId,
-      { status, resolvedAt: new Date() },
+      updateData,
       { new: true }
     );
     if (!item) return res.status(404).json({ message: 'Not found' });
@@ -708,3 +714,45 @@ export const reportHardcodedStrings = async (req: ApiKeyRequest, res: Response) 
     res.status(500).json({ message: err.message });
   }
 };
+
+/**
+ * GET /api/v1/sdk/hardcoded-report/fixes
+ * CLI Scanner: gets all resolved strings that haven't been applied to the codebase yet.
+ */
+export const getHardcodedStringFixes = async (req: ApiKeyRequest, res: Response) => {
+  try {
+    const projectId = req.apiKey!.projectId;
+    const items = await HardcodedString.find({ 
+      projectId, 
+      status: 'resolved' 
+    }).lean();
+    res.json(items);
+  } catch (err: any) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+/**
+ * POST /api/v1/sdk/hardcoded-report/apply
+ * CLI Scanner: marks strings as 'applied' once it rewrites the source code.
+ */
+export const applyHardcodedStringFixes = async (req: ApiKeyRequest, res: Response) => {
+  try {
+    const projectId = req.apiKey!.projectId;
+    const { itemIds } = req.body as { itemIds: string[] };
+
+    if (!Array.isArray(itemIds) || itemIds.length === 0) {
+      return res.status(400).json({ message: 'itemIds array is required' });
+    }
+
+    const result = await HardcodedString.updateMany(
+      { _id: { $in: itemIds }, projectId, status: 'resolved' },
+      { $set: { status: 'applied' } }
+    );
+
+    res.json({ message: 'Applied', updatedCount: result.modifiedCount });
+  } catch (err: any) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
