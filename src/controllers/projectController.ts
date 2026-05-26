@@ -540,8 +540,23 @@ export const getMissingKeys = async (req: AuthRequest, res: Response) => {
     const projectId = req.params.id as string;
     const missingKeys = await MissingTranslation.find({ projectId })
       .sort({ count: -1 }) // Most frequent first
-      .limit(50);
-    res.json(missingKeys);
+      .limit(100);
+
+    const validMissingKeys = [];
+    for (const mk of missingKeys) {
+      const exists = await Translation.exists({
+        projectId,
+        namespace: mk.namespace,
+        key: mk.key
+      });
+      if (exists) {
+        await MissingTranslation.deleteOne({ _id: mk._id });
+      } else {
+        validMissingKeys.push(mk);
+      }
+    }
+
+    res.json(validMissingKeys.slice(0, 50));
   } catch (err: any) {
     res.status(500).json({ message: err.message });
   }
@@ -646,6 +661,23 @@ export const getHardcodedStrings = async (req: AuthRequest, res: Response) => {
  * PATCH /api/projects/:id/hardcoded-strings/:itemId
  * Dashboard: set status to 'resolved' or 'dismissed'.
  */
+export const getDetectedHardcodedStrings = async (req: AuthRequest, res: Response) => {
+  try {
+    const project = (req as any).project as any;
+    if (!project) return res.status(403).json({ message: 'Project context missing' });
+    const items = await HardcodedString.find({ projectId: project._id, status: 'detected' })
+      .sort({ detectedAt: -1 })
+      .limit(500);
+    res.json(items);
+  } catch (err: any) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+/**
+ * PATCH /api/projects/:id/hardcoded-strings/:itemId
+ * Dashboard: set status to 'resolved' or 'dismissed'.
+ */
 export const updateHardcodedStringStatus = async (req: AuthRequest, res: Response) => {
   try {
     const { itemId } = req.params;
@@ -666,6 +698,94 @@ export const updateHardcodedStringStatus = async (req: AuthRequest, res: Respons
     );
     if (!item) return res.status(404).json({ message: 'Not found' });
     res.json(item);
+  } catch (err: any) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+/**
+ * POST /api/v1/sdk/hardcoded-report/auto-fix
+ * CLI Endpoint: Takes hardcoded string IDs, auto-resolves them by generating keys, 
+ * saves them as translations, and marks them as resolved. Returns the generated keys.
+ */
+export const autoFixHardcodedStrings = async (req: AuthRequest, res: Response) => {
+  try {
+    const { itemIds } = req.body;
+    if (!Array.isArray(itemIds) || itemIds.length === 0) {
+      return res.status(400).json({ message: 'itemIds must be a non-empty array' });
+    }
+
+    // AuthRequest from SDK might just use API key user (or system user).
+    // The ApiKey auth middleware sets req.project if it's an SDK request.
+    const project = (req as any).project as any;
+    if (!project) return res.status(403).json({ message: 'Project context missing' });
+    const projectId = project._id;
+
+    // Fetch the items
+    const items = await HardcodedString.find({ _id: { $in: itemIds }, projectId, status: 'detected' });
+    if (items.length === 0) {
+      return res.json({ fixes: [] });
+    }
+
+    const defaultLanguage = project.defaultLanguage || 'en';
+    const environment = ENVIRONMENTS.DEVELOPMENT;
+
+    const fixes = [];
+    const translationsToInsert = [];
+
+    for (const item of items) {
+      const rawKey = item.suggestedKey || item.text.toLowerCase().replace(/[^a-z0-9]+/g, '_').substring(0, 50);
+      const parts = rawKey.split(':');
+      let namespace = 'common';
+      let keyName = rawKey;
+      
+      if (parts.length > 1) {
+        namespace = parts[0];
+        keyName = parts.slice(1).join('_');
+      }
+
+      // Check if this precise key exists to avoid duplicate key errors, append short hash if needed
+      let finalKey = keyName;
+      let counter = 1;
+      while (await Translation.exists({ projectId, namespace, key: finalKey })) {
+        finalKey = `${keyName}_${counter}`;
+        counter++;
+      }
+
+      const resolvedKey = `${namespace}:${finalKey}`;
+      
+      // Update HardcodedString
+      item.status = 'resolved';
+      item.resolvedKey = resolvedKey;
+      item.resolvedAt = new Date();
+      await item.save();
+
+      // Prepare translation insertion
+      translationsToInsert.push({
+        projectId,
+        language: defaultLanguage,
+        namespace,
+        key: finalKey,
+        value: item.text,
+        status: TRANSLATION_STATUS.AI_SUGGESTED,
+        environment,
+      });
+
+      fixes.push({
+        _id: item._id,
+        text: item.text,
+        file: item.file,
+        line: item.line,
+        resolvedKey
+      });
+    }
+
+    // Insert new translations
+    if (translationsToInsert.length > 0) {
+      await Translation.insertMany(translationsToInsert);
+    }
+
+    res.json({ fixes });
   } catch (err: any) {
     res.status(500).json({ message: err.message });
   }
