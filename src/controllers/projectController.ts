@@ -734,6 +734,31 @@ export const autoFixHardcodedStrings = async (req: ApiKeyRequest, res: Response)
     const translationsToInsert = [];
 
     for (const item of items) {
+      // Check if a translation already exists with this exact text in the default language
+      const existingTranslation = await Translation.findOne({
+        projectId,
+        language: defaultLanguage,
+        value: item.text,
+        isArchived: false
+      });
+
+      if (existingTranslation) {
+        const resolvedKey = `${existingTranslation.namespace}:${existingTranslation.key}`;
+        item.status = 'resolved';
+        item.resolvedKey = resolvedKey;
+        item.resolvedAt = new Date();
+        await item.save();
+
+        fixes.push({
+          _id: item._id,
+          file: item.file,
+          line: item.line,
+          text: item.text,
+          resolvedKey
+        });
+        continue;
+      }
+
       const rawKey = item.suggestedKey || item.text.toLowerCase().replace(/[^a-z0-9]+/g, '_').substring(0, 50);
       const parts = rawKey.split(':');
       let namespace = 'common';
