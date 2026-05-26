@@ -661,11 +661,11 @@ export const getHardcodedStrings = async (req: AuthRequest, res: Response) => {
  * PATCH /api/projects/:id/hardcoded-strings/:itemId
  * Dashboard: set status to 'resolved' or 'dismissed'.
  */
-export const getDetectedHardcodedStrings = async (req: AuthRequest, res: Response) => {
+export const getDetectedHardcodedStrings = async (req: ApiKeyRequest, res: Response) => {
   try {
-    const project = (req as any).project as any;
-    if (!project) return res.status(403).json({ message: 'Project context missing' });
-    const items = await HardcodedString.find({ projectId: project._id, status: 'detected' })
+    const projectId = req.apiKey?.projectId;
+    if (!projectId) return res.status(403).json({ message: 'Project context missing' });
+    const items = await HardcodedString.find({ projectId, status: 'detected' })
       .sort({ detectedAt: -1 })
       .limit(500);
     res.json(items);
@@ -708,18 +708,18 @@ export const updateHardcodedStringStatus = async (req: AuthRequest, res: Respons
  * CLI Endpoint: Takes hardcoded string IDs, auto-resolves them by generating keys, 
  * saves them as translations, and marks them as resolved. Returns the generated keys.
  */
-export const autoFixHardcodedStrings = async (req: AuthRequest, res: Response) => {
+export const autoFixHardcodedStrings = async (req: ApiKeyRequest, res: Response) => {
   try {
     const { itemIds } = req.body;
     if (!Array.isArray(itemIds) || itemIds.length === 0) {
       return res.status(400).json({ message: 'itemIds must be a non-empty array' });
     }
 
-    // AuthRequest from SDK might just use API key user (or system user).
-    // The ApiKey auth middleware sets req.project if it's an SDK request.
-    const project = (req as any).project as any;
-    if (!project) return res.status(403).json({ message: 'Project context missing' });
-    const projectId = project._id;
+    const projectId = req.apiKey?.projectId;
+    if (!projectId) return res.status(403).json({ message: 'Project context missing' });
+    
+    const project = await Project.findById(projectId);
+    if (!project) return res.status(404).json({ message: 'Project not found' });
 
     // Fetch the items
     const items = await HardcodedString.find({ _id: { $in: itemIds }, projectId, status: 'detected' });
