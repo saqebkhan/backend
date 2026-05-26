@@ -1,5 +1,5 @@
 import express from 'express';
-import { createProject, getProjects, getProjectKeys, createNewKey, getProjectDetails, updateProject, inviteMember, getProjectMembers, acceptInvitation, updateMemberRole, removeMember, deleteApiKey, rotateKey, addEnvironment, removeEnvironment, toggleEnvironmentRestriction, getMissingKeys, getContentGaps, getKeyMissingEnvironments, duplicateKeyToEnvironment } from '../controllers/projectController.js';
+import { createProject, getProjects, getProjectKeys, createNewKey, getProjectDetails, updateProject, inviteMember, getProjectMembers, acceptInvitation, updateMemberRole, removeMember, deleteApiKey, rotateKey, addEnvironment, removeEnvironment, toggleEnvironmentRestriction, getMissingKeys, getContentGaps, getKeyMissingEnvironments, duplicateKeyToEnvironment, getHardcodedStrings, updateHardcodedStringStatus } from '../controllers/projectController.js';
 import { protect } from '../middleware/auth.js';
 
 const router = express.Router();
@@ -19,6 +19,8 @@ router.get('/:id/missing-keys', protect, getMissingKeys);
 router.get('/:id/content-gaps', protect, getContentGaps);
 router.get('/:id/key-missing-envs', protect, getKeyMissingEnvironments);
 router.post('/:id/duplicate-key', protect, duplicateKeyToEnvironment);
+router.get('/:id/hardcoded-strings', protect, getHardcodedStrings);
+router.patch('/:id/hardcoded-strings/:itemId', protect, updateHardcodedStringStatus);
 
 // Member Management
 router.put('/:id/members/:memberId', protect, updateMemberRole);

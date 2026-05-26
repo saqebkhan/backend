@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { AuthRequest } from '../middleware/auth.js';
 import Project from '../models/Project.js';
 import MissingTranslation from '../models/MissingTranslation.js';
+import HardcodedString from '../models/HardcodedString.js';
 import User from '../models/User.js';
 import Invitation from '../models/Invitation.js';
 import ProjectMember from '../models/ProjectMember.js';
@@ -15,6 +16,7 @@ import { ROLES, INVITATION_STATUS, API_KEY_STATUS, ENVIRONMENTS, API_KEY_PERMISS
 import { isPrivilegedRole } from '../utils/rbac.js';
 import { logger } from '../utils/logger.js';
 import { audit } from '../services/audit.service.js';
+import type { ApiKeyRequest } from '../middleware/apiKeyAuth.js';
 
 export const createProject = async (req: AuthRequest, res: Response) => {
   const { name, description, defaultLanguage } = req.body;
@@ -617,6 +619,92 @@ export const duplicateKeyToEnvironment = async (req: AuthRequest, res: Response)
     await Translation.insertMany(duplicates);
     res.json({ message: `Successfully duplicated ${duplicates.length} translations to ${targetEnv}` });
   } catch (err: any) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+// ─── Hardcoded String Detection ──────────────────────────────────────────────
+
+/**
+ * GET /api/projects/:id/hardcoded-strings
+ * Dashboard: returns all detected (non-dismissed, non-resolved) hardcoded strings.
+ */
+export const getHardcodedStrings = async (req: AuthRequest, res: Response) => {
+  try {
+    const projectId = req.params.id as string;
+    const { status = 'detected' } = req.query;
+    const items = await HardcodedString.find({ projectId, status })
+      .sort({ detectedAt: -1 })
+      .limit(200);
+    res.json(items);
+  } catch (err: any) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+/**
+ * PATCH /api/projects/:id/hardcoded-strings/:itemId
+ * Dashboard: set status to 'resolved' or 'dismissed'.
+ */
+export const updateHardcodedStringStatus = async (req: AuthRequest, res: Response) => {
+  try {
+    const { itemId } = req.params;
+    const { status } = req.body as { status: 'resolved' | 'dismissed' };
+    if (!['resolved', 'dismissed'].includes(status)) {
+      return res.status(400).json({ message: 'status must be resolved or dismissed' });
+    }
+    const item = await HardcodedString.findByIdAndUpdate(
+      itemId,
+      { status, resolvedAt: new Date() },
+      { new: true }
+    );
+    if (!item) return res.status(404).json({ message: 'Not found' });
+    res.json(item);
+  } catch (err: any) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+/**
+ * POST /api/v1/sdk/hardcoded-report
+ * CLI Scanner: receives an array of detected hardcoded strings and upserts them.
+ * Auth: API Key (x-api-key header)
+ */
+export const reportHardcodedStrings = async (req: ApiKeyRequest, res: Response) => {
+  try {
+    const projectId = req.apiKey!.projectId;
+    const items: Array<{
+      text: string;
+      file: string;
+      line: number;
+      context: string;
+      suggestedKey: string;
+    }> = req.body.items || [];
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ message: 'items array is required' });
+    }
+
+    let upserted = 0;
+    for (const item of items) {
+      await HardcodedString.findOneAndUpdate(
+        { projectId, file: item.file, line: item.line, text: item.text },
+        {
+          $set: {
+            context:      item.context || '',
+            suggestedKey: item.suggestedKey || '',
+            status:       'detected',
+            detectedAt:   new Date(),
+          }
+        },
+        { upsert: true, new: true }
+      );
+      upserted++;
+    }
+
+    res.status(202).json({ message: 'Accepted', upserted });
+  } catch (err: any) {
+    logger.error('reportHardcodedStrings error:', err);
     res.status(500).json({ message: err.message });
   }
 };
